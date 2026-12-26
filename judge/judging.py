@@ -369,7 +369,7 @@ async def judge_submission(fields: dict, on_progress=None) -> dict:
                                f"test {name}: {why}" if why else f"test {name}",
                                res=res, test=name)
             passed += 1
-            if on_progress is not None:
+            if on_progress is not None and passed < len(tests):
                 await on_progress(passed, len(tests))
         return verdict("AC", passed, res=res)
     finally:

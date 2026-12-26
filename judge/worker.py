@@ -11,6 +11,8 @@ import asyncio
 import logging
 import os
 import socket
+import time
+from collections.abc import Callable
 
 import redis.asyncio as aioredis
 
@@ -31,6 +33,10 @@ TESTCASES_DIR = os.environ.get("TESTCASES_DIR", "/testcases")
 # correct via the idempotent write, just wasted CPU): Python runs at time_mult=3.0,
 # so ~10 tests at a 2s limit approach 60s; 120s leaves headroom.
 RECLAIM_IDLE_MS = 120_000
+# Minimum monotonic interval between orphan-reclaim scans while busy; well below
+# RECLAIM_IDLE_MS so crashed-worker submissions are still recovered promptly
+# without paying an XAUTOCLAIM round-trip on every submission.
+RECLAIM_INTERVAL_S = 15.0
 
 log = logging.getLogger("judge")
 
@@ -56,34 +62,117 @@ async def judge(fields: dict, on_progress=None) -> dict:
 
 
 async def handle(r: aioredis.Redis, msg_id: str, fields: dict) -> None:
-    async def on_progress(passed: int, total: int) -> None:
-        # Fire-and-forget progress for the live bars: a dropped tick is harmless
-        # (the verdict is authoritative), so a publish failure never breaks judging.
-        try:
-            await r.xadd(
-                PROGRESS,
-                {
-                    "submission_id": fields["submission_id"],
-                    "tests_passed": str(passed),
-                    "tests_total": str(total),
-                },
-                maxlen=2000,
-                approximate=True,
-            )
-        except Exception:
-            log.debug("progress publish failed", exc_info=True)
-
     # No fields = the message was trimmed out from under its PEL entry (stream hit
     # MAXLEN while un-acked). Nothing to judge; ack so it stops being reclaimed.
     if not fields:
         await r.xack(SUBMISSIONS, JUDGE_GROUP, msg_id)
         log.warning("acked trimmed/empty submission message %s", msg_id)
         return
-    verdict = await judge(fields, on_progress)
-    await r.xadd(VERDICTS, verdict, maxlen=VERDICTS_MAXLEN, approximate=True)
-    await r.xack(SUBMISSIONS, JUDGE_GROUP, msg_id)
+
+    # Single-slot coalescing progress publisher: judging never awaits Redis for
+    # cosmetic ticks, and at most one progress XADD is ever in flight per worker.
+    latest_progress: tuple[int, int] | None = None
+    progress_ready = asyncio.Event()
+
+    async def on_progress(passed: int, total: int) -> None:
+        nonlocal latest_progress
+        latest_progress = (passed, total)
+        progress_ready.set()
+
+    async def _publish_progress() -> None:
+        nonlocal latest_progress
+        while True:
+            await progress_ready.wait()
+            progress_ready.clear()
+            item = latest_progress
+            latest_progress = None
+            if item is None:
+                continue
+            passed, total = item
+            try:
+                await r.xadd(
+                    PROGRESS,
+                    {
+                        "submission_id": fields["submission_id"],
+                        "tests_passed": str(passed),
+                        "tests_total": str(total),
+                    },
+                    maxlen=2000,
+                    approximate=True,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("progress publish failed", exc_info=True)
+
+    progress_task = asyncio.create_task(_publish_progress())
+    try:
+        verdict = await judge(fields, on_progress)
+    finally:
+        # Cancel and await before publishing the verdict so a late progress tick
+        # can never land in Redis after the authoritative verdict.
+        progress_task.cancel()
+        try:
+            await progress_task
+        except asyncio.CancelledError:
+            pass
+
+    async with r.pipeline(transaction=True) as pipe:
+        pipe.xadd(VERDICTS, verdict, maxlen=VERDICTS_MAXLEN, approximate=True)
+        pipe.xack(SUBMISSIONS, JUDGE_GROUP, msg_id)
+        await pipe.execute()
     # The per-submission "judged" line (with the decisive sandbox JSON) is emitted
     # by judge_submission itself; the internal-error path is logged in judge().
+
+
+async def run_worker_loop(
+    r: aioredis.Redis,
+    *,
+    reclaim_interval_s: float = RECLAIM_INTERVAL_S,
+    clock: Callable[[], float] = time.monotonic,
+    max_iterations: int | None = None,
+) -> None:
+    last_reclaim: float | None = None
+    reclaim_due = True
+    iterations = 0
+    while max_iterations is None or iterations < max_iterations:
+        iterations += 1
+        try:
+            messages = []
+            # Reclaim work orphaned by a crashed worker on a throttled interval
+            # (or after an idle XREADGROUP timeout). count=1 spreads a backlog
+            # across workers instead of one grabbing a batch to judge serially.
+            now = clock()
+            if (
+                reclaim_due
+                or last_reclaim is None
+                or (now - last_reclaim) >= reclaim_interval_s
+            ):
+                reclaimed = await r.xautoclaim(
+                    SUBMISSIONS, JUDGE_GROUP, CONSUMER,
+                    min_idle_time=RECLAIM_IDLE_MS, count=1,
+                )
+                last_reclaim = clock()
+                reclaim_due = False
+                if reclaimed:
+                    messages.extend(reclaimed[1])
+            # ...then block for new submissions.
+            if not messages:
+                resp = await r.xreadgroup(
+                    JUDGE_GROUP, CONSUMER, {SUBMISSIONS: ">"}, count=1, block=5000
+                )
+                for _stream, msgs in resp or []:
+                    messages.extend(msgs)
+                if not messages:
+                    # Idle timeout: check for orphaned work on the next pass.
+                    reclaim_due = True
+            for msg_id, fields in messages:
+                await handle(r, msg_id, fields)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("worker loop error; retrying in 1s")
+            await asyncio.sleep(1)
 
 
 async def main() -> None:
@@ -97,29 +186,7 @@ async def main() -> None:
         if "BUSYGROUP" not in str(e):
             raise
     log.info("worker %s ready", CONSUMER)
-    while True:
-        try:
-            # First reclaim work orphaned by a crashed worker. count=1 spreads a
-            # backlog across workers instead of one grabbing a batch to judge serially.
-            reclaimed = await r.xautoclaim(
-                SUBMISSIONS, JUDGE_GROUP, CONSUMER,
-                min_idle_time=RECLAIM_IDLE_MS, count=1,
-            )
-            messages = list(reclaimed[1]) if reclaimed else []
-            # ...then block for new submissions.
-            if not messages:
-                resp = await r.xreadgroup(
-                    JUDGE_GROUP, CONSUMER, {SUBMISSIONS: ">"}, count=1, block=5000
-                )
-                for _stream, msgs in resp or []:
-                    messages.extend(msgs)
-            for msg_id, fields in messages:
-                await handle(r, msg_id, fields)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("worker loop error; retrying in 1s")
-            await asyncio.sleep(1)
+    await run_worker_loop(r)
 
 
 if __name__ == "__main__":
